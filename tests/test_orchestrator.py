@@ -164,13 +164,13 @@ class TestCatalog(unittest.TestCase):
         self.assertEqual(orchestrator.repos_from_catalog(catalog), ["canonical/a-snap", "canonical/b-snap"])
 
 
-class TestRuntimeDependencies(unittest.TestCase):
+class TestLabTestDependencies(unittest.TestCase):
     def test_detects_changed_lines_only_in_snapcraft(self):
         for filename in ("snap/snapcraft.yaml", "snapcraft.yaml", "README.md", ".github/workflows/ci.yaml"):
             with self.subTest(filename=filename):
                 expected = ["llama.cpp"] if filename in {"snap/snapcraft.yaml", "snapcraft.yaml"} else []
                 self.assertEqual(
-                    orchestrator.runtime_dependencies([{"filename": filename, "patch": LLAMA_PATCH}]), expected,
+                    orchestrator.lab_test_dependencies([{"filename": filename, "patch": LLAMA_PATCH}]), expected,
                 )
 
     def test_detects_runtime_urls(self):
@@ -181,7 +181,7 @@ class TestRuntimeDependencies(unittest.TestCase):
         ]:
             with self.subTest(url=url):
                 files = [{"filename": "snap/snapcraft.yaml", "patch": f"+    source: https://github.com/{url}/v2"}]
-                self.assertEqual(orchestrator.runtime_dependencies(files), [expected])
+                self.assertEqual(orchestrator.lab_test_dependencies(files), [expected])
 
     def test_renovate_llamacpp_release_updates(self):
         release = "https://github.com/canonical/llama.cpp-builds/releases/download"
@@ -199,21 +199,21 @@ class TestRuntimeDependencies(unittest.TestCase):
             with self.subTest(field=field, asset=asset):
                 diff = f"-      {field}: {release}/v0.5.0/{asset}\n+      {field}: {release}/v0.6.0/{asset}"
                 files = [{"filename": "snap/snapcraft.yaml", "patch": diff}]
-                self.assertEqual(orchestrator.runtime_dependencies(files), ["llama.cpp"])
+                self.assertEqual(orchestrator.lab_test_dependencies(files), ["llama.cpp"])
 
     def test_renovate_openvino_release_update(self):
         release = "https://github.com/openvinotoolkit/model_server/releases/download"
         asset = "ovms_ubuntu24_2026.2.0_python_off.tar.gz"
         diff = f"-    source: {release}/v2026.2/{asset}\n+    source: {release}/v2026.2.1/{asset}"
         files = [{"filename": "snap/snapcraft.yaml", "patch": diff}]
-        self.assertEqual(orchestrator.runtime_dependencies(files), ["openvino"])
+        self.assertEqual(orchestrator.lab_test_dependencies(files), ["openvino"])
 
     def test_source_tag_with_unchanged_runtime_source(self):
         for part in ("cli-intel-opencl-icd", "intel-opencl-icd", "intel-compute-runtime"):
             with self.subTest(part=part):
                 diff = TAG_PATCH.replace("cli-intel-opencl-icd", part)
                 files = [{"filename": "snap/snapcraft.yaml", "patch": diff}]
-                self.assertEqual(orchestrator.runtime_dependencies(files), ["intel-compute-runtime"])
+                self.assertEqual(orchestrator.lab_test_dependencies(files), ["intel-compute-runtime"])
 
     def test_ignores_renovate_modelctl_and_webui_release_updates(self):
         for package, asset in [
@@ -224,12 +224,12 @@ class TestRuntimeDependencies(unittest.TestCase):
                 release = f"https://github.com/canonical/{package}/releases/download"
                 diff = f"-    source: {release}/v1.0.0/{asset}\n+    source: {release}/v1.1.0/{asset}"
                 files = [{"filename": "snap/snapcraft.yaml", "patch": diff}]
-                self.assertEqual(orchestrator.runtime_dependencies(files), [])
+                self.assertEqual(orchestrator.lab_test_dependencies(files), [])
 
     def test_ignores_unrelated_context_and_missing_patch(self):
         files = [{"filename": "snap/snapcraft.yaml", "patch": OTHER_PATCH}]
-        self.assertEqual(orchestrator.runtime_dependencies(files), [])
-        self.assertEqual(orchestrator.runtime_dependencies([{"filename": "snap/snapcraft.yaml"}]), [])
+        self.assertEqual(orchestrator.lab_test_dependencies(files), [])
+        self.assertEqual(orchestrator.lab_test_dependencies([{"filename": "snap/snapcraft.yaml"}]), [])
 
     def test_source_context_does_not_leak_to_other_keys_or_hunks(self):
         for change in [
@@ -240,7 +240,7 @@ class TestRuntimeDependencies(unittest.TestCase):
                 "filename": "snap/snapcraft.yaml",
                 "patch": "     source: https://github.com/canonical/intel-compute-runtime-bundle.git\n" + change,
             }]
-            self.assertEqual(orchestrator.runtime_dependencies(files), [])
+            self.assertEqual(orchestrator.lab_test_dependencies(files), [])
 
 
 class TestTrigger(unittest.TestCase):
@@ -358,7 +358,7 @@ class TestProcess(unittest.TestCase):
         for pr, expected in [
             (make_pr(author="someone"), "skip-author"),
             (make_pr(draft=True), "skip-draft"),
-            (make_pr(title="Update llama.cpp"), "skip-not-runtime"),
+            (make_pr(title="Update llama.cpp"), "skip-no-lab-test-dependencies"),
         ]:
             github = FakeGitHub(files=[])
             self.assertEqual(self.process(github, pr), expected)
