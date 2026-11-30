@@ -12,6 +12,3 @@ The [Run CI Orchestrator](.github/workflows/run-orchestrator.yaml) workflow call
 2. Trigger the lab workflow with the `trigger-tests` label and track the run and its
    result in a PR comment.
 3. Merge only the tested commit, and only after the lab tests and other checks pass.
-
-The orchestrator handles transient GitHub outages when applying the test label by
-retrying with exponential backoff.
