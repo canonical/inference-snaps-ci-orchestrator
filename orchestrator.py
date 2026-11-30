@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Orchestrate lab tests and merges for Renovate runtime PRs in inference snaps.
+"""Orchestrate lab tests and merges for Renovate dependency PRs in inference snaps.
 
 On every run this script:
 
 1. Fetches the list of onboarded inference snaps.
 2. Lists the open pull requests of each snap repository.
-3. For each PR opened by Renovate that changes a runtime dependency affecting
-   inference (llama.cpp, OpenVINO, Intel compute runtime, drivers, ...):
-   - reconciles delivery of the trigger label per head SHA using a PR comment,
-   - updates that comment with the associated workflow run and its outcome,
+3. For each PR opened by Renovate that updates a dependency requiring lab tests:
+   - creates a PR comment to track testing for the current head commit,
+   - adds the `trigger-tests` label to start the lab workflow,
+   - checks whether GitHub added the label before retrying,
+   - finds the lab workflow run for that commit and links it in the comment,
+   - updates the comment as the run progresses and records its result,
    - merges the tested SHA only after the lab workflow and other checks pass.
 
 Only the Python standard library is used.
@@ -36,8 +38,9 @@ MAX_LABEL_ATTEMPTS = 3
 LABEL_RETRY_GRACE = timedelta(minutes=5)
 RUN_DISCOVERY_TIMEOUT = timedelta(minutes=30)
 
-# Matched only against changes in snapcraft.yaml.
-RUNTIME_PATTERNS = {
+# Add patterns here for any Renovate dependency updates that need lab tests.
+# Matching is limited to snapcraft.yaml changes.
+LAB_TEST_DEPENDENCY_PATTERNS = {
     "llama.cpp": re.compile(r"llama\.?cpp", re.IGNORECASE),
     "openvino": re.compile(r"openvino|model_server|\bovms", re.IGNORECASE),
     "intel-compute-runtime": re.compile(r"compute-runtime", re.IGNORECASE),
@@ -167,7 +170,7 @@ def dependency_changes(files):
         if f["filename"] not in {"snap/snapcraft.yaml", "snapcraft.yaml"}:
             continue
         if not f.get("patch"):
-            log.warning("%s: missing patch; cannot classify runtime changes", f["filename"])
+            log.warning("%s: missing patch; cannot classify dependency changes", f["filename"])
             continue
         source = None
         for line in (f.get("patch") or "").splitlines():
@@ -186,12 +189,12 @@ def dependency_changes(files):
                     yield source[1]
 
 
-def runtime_dependencies(files):
-    """Return the names of the runtime dependencies changed by the PR."""
+def lab_test_dependencies(files):
+    """Return the changed dependencies that require lab tests."""
     texts = list(dependency_changes(files))
     return sorted(
         name
-        for name, pattern in RUNTIME_PATTERNS.items()
+        for name, pattern in LAB_TEST_DEPENDENCY_PATTERNS.items()
         if any(pattern.search(text) for text in texts)
     )
 
@@ -339,11 +342,11 @@ class Orchestrator:
             return "skip-draft"
 
         files = self.github.get_all(f"/repos/{repo}/pulls/{pr['number']}/files")
-        dependencies = runtime_dependencies(files)
+        dependencies = lab_test_dependencies(files)
         if not dependencies:
-            log.info("%s: no runtime dependency changes", ref)
-            return "skip-not-runtime"
-        log.info("%s: %r changes runtime dependencies: %s", ref, pr["title"], ", ".join(dependencies))
+            log.info("%s: no dependency changes requiring lab tests", ref)
+            return "skip-no-lab-test-dependencies"
+        log.info("%s: %r changes dependencies requiring lab tests: %s", ref, pr["title"], ", ".join(dependencies))
 
         sha = pr["head"]["sha"]
         comments_path = f"/repos/{repo}/issues/{pr['number']}/comments"
