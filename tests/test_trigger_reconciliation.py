@@ -228,6 +228,37 @@ class TriggerReconciliationTests(unittest.TestCase):
         self.assertEqual(self.state().state, "needs-triage")
         self.assertEqual(self.label_requests, 3)
 
+    def test_rate_limited_label_is_retried_on_later_run(self):
+        for status, headers in (
+            (429, None),
+            (403, {"Retry-After": "60"}),
+            (403, {"X-RateLimit-Remaining": "0"}),
+        ):
+            with self.subTest(status=status, headers=headers):
+                self.comment = None
+                self.label_requests = 0
+                with HTTPError(self.issue, status, "Rate limited", headers, BytesIO()) as error:
+                    self.label_error = error
+                    with self.assertLogs("orchestrator", level="WARNING"):
+                        self.assertEqual(self.poll(), "wait")
+                self.assertEqual(self.state().state, "label-requested")
+                self.assertEqual(self.label_requests, 1)
+
+                self.now += orch.LABEL_RETRY_GRACE
+                self.label_error = None
+                later_run = orch.Orchestrator(self.github, dry_run=False)
+                self.assertEqual(later_run.process(self.repo, self.pr), "label")
+                self.assertEqual(self.state().state, "waiting-for-run")
+                self.assertEqual(self.label_requests, 2)
+
+    def test_permission_denied_label_still_needs_triage(self):
+        with HTTPError(self.issue, 403, "Forbidden", {}, BytesIO()) as error:
+            self.label_error = error
+            with self.assertLogs("orchestrator", level="WARNING"), self.assertRaises(HTTPError):
+                self.poll()
+        self.assertEqual(self.state().state, "needs-triage")
+        self.assertEqual(self.label_requests, 1)
+
     def test_add_then_remove_after_502_is_delivery_not_a_retry(self):
         self.label_error = self.gateway_error()
         with self.assertRaises(HTTPError):
