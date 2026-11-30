@@ -12,11 +12,10 @@ On every run this script:
    - finds the lab workflow run for that commit and links it in the comment,
    - updates the comment as the run progresses and records its result,
    - merges the tested SHA only after the lab workflow and other checks pass.
-
-Only the Python standard library is used.
 """
 
 import argparse
+import base64
 import json
 import logging
 import os
@@ -28,6 +27,8 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+import yaml
+
 CATALOG_URL = "https://canonical.github.io/inference-snaps-admin/onboarded-snaps.json"
 GITHUB_API_URL = "https://api.github.com"
 TRIGGER_LABEL = "trigger-tests"
@@ -37,6 +38,8 @@ LAB_JOB_RE = re.compile(r"^trigger-tests / test(?: \(| /|$)")
 MAX_LABEL_ATTEMPTS = 3
 LABEL_RETRY_GRACE = timedelta(minutes=5)
 RUN_DISCOVERY_TIMEOUT = timedelta(minutes=30)
+SNAPCRAFT_PATHS = {"snap/snapcraft.yaml", "snapcraft.yaml"}
+SOURCE_FIELDS = ("source", "source-url")
 
 # Add patterns here for any Renovate dependency updates that need lab tests.
 # Matching is limited to snapcraft.yaml changes.
@@ -174,38 +177,52 @@ def repos_from_catalog(catalog):
     return sorted(repos)
 
 
-def dependency_changes(files):
-    """Yield changed snapcraft lines, including sources of changed source tags."""
-    for f in files:
-        if f["filename"] not in {"snap/snapcraft.yaml", "snapcraft.yaml"}:
-            continue
-        if not f.get("patch"):
-            log.warning("%s: missing patch; cannot classify dependency changes", f["filename"])
-            continue
-        source = None
-        for line in (f.get("patch") or "").splitlines():
-            if line.startswith("@@"):
-                source = None
-                continue
-            # Renovate changes source-tag while leaving the source URL untouched.
-            match = re.match(r" ([ \t]+)source:\s*(.+)", line)
-            if match:
-                source = (match.group(1), match.group(2))
-            elif source and not re.match(r"[ +\-]" + re.escape(source[0]) + r"source-tag:", line):
-                source = None
-            if line.startswith(("+", "-")) and not line.startswith(("+++", "---")):
-                yield line[1:]
-                if source:
-                    yield source[1]
+def snapcraft_parts(contents):
+    if contents is None:
+        return {}
+    try:
+        manifest = yaml.safe_load(contents)
+    except yaml.YAMLError as error:
+        raise ValueError(f"invalid Snapcraft YAML: {error}") from error
+    if not isinstance(manifest, dict):
+        raise ValueError("Snapcraft manifest must be a mapping")
+    parts = manifest.get("parts", {})
+    if not isinstance(parts, dict) or any(not isinstance(part, dict) for part in parts.values()):
+        raise ValueError("Snapcraft parts must be mappings")
+    return parts
 
 
-def lab_test_dependencies(files):
-    """Return the changed dependencies that require lab tests."""
-    texts = list(dependency_changes(files))
+def source_strings(value):
+    """Yield URLs from scalar sources and conditional source lists."""
+    pending = [value]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, (list, dict)) and id(item) not in seen:
+            seen.add(id(item))
+            pending.extend(item.values() if isinstance(item, dict) else item)
+
+
+def lab_test_dependencies(before, after):
+    """Match sources only in parts whose source or source-tag changed."""
+    old_parts, new_parts = snapcraft_parts(before), snapcraft_parts(after)
+    sources = set()
+    for name in old_parts.keys() | new_parts.keys():
+        old, new = old_parts.get(name, {}), new_parts.get(name, {})
+        try:
+            changed = any(old.get(field) != new.get(field) for field in (*SOURCE_FIELDS, "source-tag"))
+        except RecursionError as error:
+            raise ValueError(f"recursive source in Snapcraft part {name!r}") from error
+        if changed:
+            for part in (old, new):
+                for field in SOURCE_FIELDS:
+                    sources.update(source_strings(part.get(field)))
     return sorted(
         name
         for name, pattern in LAB_TEST_DEPENDENCY_PATTERNS.items()
-        if any(pattern.search(text) for text in texts)
+        if any(pattern.search(source) for source in sources)
     )
 
 
@@ -351,14 +368,14 @@ class Orchestrator:
             log.info("%s: skipping draft PR", ref)
             return "skip-draft"
 
+        sha = pr["head"]["sha"]
         files = self.github.get_all(f"/repos/{repo}/pulls/{pr['number']}/files")
-        dependencies = lab_test_dependencies(files)
+        dependencies = self.changed_dependencies(repo, pr, files)
         if not dependencies:
             log.info("%s: no dependency changes requiring lab tests", ref)
             return "skip-no-lab-test-dependencies"
         log.info("%s: %r changes dependencies requiring lab tests: %s", ref, pr["title"], ", ".join(dependencies))
 
-        sha = pr["head"]["sha"]
         comments_path = f"/repos/{repo}/issues/{pr['number']}/comments"
         comments = self.github.get_all(comments_path)
         trigger = find_trigger(comments, sha)
@@ -444,6 +461,43 @@ class Orchestrator:
                 raise ValueError(f"Merge refused: {response.get('message')}")
             self.update_trigger(repo, trigger, "merged", run["status"])
         return "merge"
+
+    def changed_dependencies(self, repo, pr, files):
+        manifests = []
+        for file in files:
+            filename = file["filename"]
+            status = file["status"]
+            previous = file["previous_filename"] if status == "renamed" else filename
+            before = previous if previous in SNAPCRAFT_PATHS and status != "added" else None
+            after = filename if filename in SNAPCRAFT_PATHS and status != "removed" else None
+            if before or after:
+                manifests.append((before, after))
+        if not manifests:
+            return []
+
+        head = pr["head"]["sha"]
+        merge_base = None
+        if any(before for before, _ in manifests):
+            # Compare against what the PR branched from, not later changes on the base branch.
+            base = pr["base"]["sha"]
+            comparison = self.github.get(f"/repos/{repo}/compare/{base}...{head}?per_page=1")
+            merge_base = comparison["merge_base_commit"]["sha"]
+
+        dependencies = set()
+        for before, after in manifests:
+            old = self.read_snapcraft(repo, before, merge_base) if before else None
+            new = self.read_snapcraft(repo, after, head) if after else None
+            try:
+                dependencies.update(lab_test_dependencies(old, new))
+            except ValueError as error:
+                raise ValueError(f"{after or before}: {error}") from error
+        return sorted(dependencies)
+
+    def read_snapcraft(self, repo, filename, sha):
+        payload = self.github.get(f"/repos/{repo}/contents/{filename}?ref={sha}")
+        if not isinstance(payload, dict) or payload.get("encoding") != "base64" or not isinstance(payload.get("content"), str):
+            raise ValueError(f"{repo}: unexpected contents response for {filename} at {sha}")
+        return base64.b64decode("".join(payload["content"].split()), validate=True).decode("utf-8-sig")
 
     @staticmethod
     def matches_trigger(run, pr, trigger):
