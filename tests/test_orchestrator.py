@@ -1,3 +1,4 @@
+import base64
 import copy
 import os
 import unittest
@@ -14,29 +15,29 @@ AFTER = "2026-11-20T11:00:00Z"
 POLL_AT = "2026-11-20T10:10:00Z"
 SHA = "a" * 40
 OTHER_SHA = "b" * 40
+BASE_SHA = "c" * 40
+MERGE_BASE_SHA = "d" * 40
 REPO = "canonical/foo-snap"
 LAB_NAME = "trigger-tests / test (gpu) / intel-gpu (queue)"
 
-LLAMA_PATCH = """@@ -166,8 +166,8 @@ parts:
-   llamacpp:
-     plugin: dump
--      - on amd64: https://github.com/canonical/llama.cpp-builds/releases/download/b11408/llamacpp-amd64.tar.gz
-+      - on amd64: https://github.com/canonical/llama.cpp-builds/releases/download/b11643/llamacpp-amd64.tar.gz
+LLAMA_SNAPCRAFT = """parts:
+  llamacpp:
+    plugin: dump
+    source:
+      - on amd64: https://github.com/canonical/llama.cpp-builds/releases/download/b11643/llamacpp-amd64.tar.gz
 """
 
-TAG_PATCH = """@@ -156,4 +156,4 @@ parts:
-   cli-intel-opencl-icd:
-     source: https://github.com/canonical/intel-compute-runtime-bundle.git
--    source-tag: 26.01.36711.4
-+    source-tag: 26.22.38646.4
-     plugin: make
+TAG_SNAPCRAFT = """parts:
+  cli-intel-opencl-icd:
+    source: https://github.com/canonical/intel-compute-runtime-bundle.git
+    source-type: git
+    source-tag: 26.22.38646.4
+    plugin: make
 """
 
-OTHER_PATCH = """@@ -1,3 +1,3 @@ parts:
-   llamacpp:
--    source-tag: v1.0.0
-+    source-tag: v1.1.0
-"""
+
+def contents_payload(manifest):
+    return {"encoding": "base64", "content": base64.b64encode(manifest.encode()).decode()}
 
 
 def make_pr(number=1, author="renovate[bot]", title="Update dependency foo", labels=(), draft=False, sha=SHA):
@@ -48,6 +49,7 @@ def make_pr(number=1, author="renovate[bot]", title="Update dependency foo", lab
         "draft": draft,
         "labels": [{"name": name} for name in labels],
         "head": {"sha": sha, "ref": "renovate/runtime"},
+        "base": {"sha": BASE_SHA},
     }
 
 
@@ -87,7 +89,7 @@ def workflow_run(run_id=100, sha=SHA, at=AFTER, status="completed", conclusion="
 
 class FakeGitHub:
     def __init__(self, files=None, comments=(), runs=(), jobs=None, checks=(), statuses=()):
-        self.files = files if files is not None else [{"filename": "snap/snapcraft.yaml", "patch": LLAMA_PATCH}]
+        self.files = files if files is not None else [{"filename": "snap/snapcraft.yaml", "status": "added"}]
         self.comments = copy.deepcopy(list(comments))
         self.runs = copy.deepcopy(list(runs))
         self.jobs = jobs if jobs is not None else {100: [job()]}
@@ -122,6 +124,8 @@ class FakeGitHub:
 
     def get(self, path):
         self.reads.append(path)
+        if path.startswith(f"/repos/{REPO}/contents/snap/snapcraft.yaml?ref="):
+            return contents_payload(LLAMA_SNAPCRAFT)
         if path == f"/repos/{REPO}/pulls/{self.pr['number']}":
             return self.pr
         if "/actions/runs/" in path:
@@ -165,14 +169,6 @@ class TestCatalog(unittest.TestCase):
 
 
 class TestLabTestDependencies(unittest.TestCase):
-    def test_detects_changed_lines_only_in_snapcraft(self):
-        for filename in ("snap/snapcraft.yaml", "snapcraft.yaml", "README.md", ".github/workflows/ci.yaml"):
-            with self.subTest(filename=filename):
-                expected = ["llama.cpp"] if filename in {"snap/snapcraft.yaml", "snapcraft.yaml"} else []
-                self.assertEqual(
-                    orchestrator.lab_test_dependencies([{"filename": filename, "patch": LLAMA_PATCH}]), expected,
-                )
-
     def test_detects_runtime_urls(self):
         for url, expected in [
             ("openvinotoolkit/model_server", "openvino"),
@@ -180,40 +176,55 @@ class TestLabTestDependencies(unittest.TestCase):
             ("oneapi-src/level-zero", "level-zero"),
         ]:
             with self.subTest(url=url):
-                files = [{"filename": "snap/snapcraft.yaml", "patch": f"+    source: https://github.com/{url}/v2"}]
-                self.assertEqual(orchestrator.lab_test_dependencies(files), [expected])
+                template = f"parts:\n  engine:\n    source: https://github.com/{url}/VERSION"
+                self.assertEqual(
+                    orchestrator.lab_test_dependencies(template.replace("VERSION", "v1"),
+                                                       template.replace("VERSION", "v2")),
+                    [expected],
+                )
 
     def test_renovate_llamacpp_release_updates(self):
-        release = "https://github.com/canonical/llama.cpp-builds/releases/download"
-        for field, asset in [
-            ("- on amd64", "llamacpp-amd64.tar.gz"),
-            ("- on arm64", "llamacpp-arm64.tar.gz"),
-            ("- on amd64", "llamacpp-amd64+cuda12.tar.gz"),
-            ("- on arm64", "llamacpp-arm64+cuda12.tar.gz"),
-            ("- on amd64", "llamacpp-amd64+cuda12.9.tar.gz"),
-            ("- on arm64", "llamacpp-arm64+cuda12.9.tar.gz"),
-            ("- on amd64", "llamacpp-amd64+rocm.tar.gz"),
-            ("source", "llamacpp-amd64+rocm.tar.gz"),
-            ("source", "llamacpp-amd64+onemkl.tar.gz"),
-        ]:
-            with self.subTest(field=field, asset=asset):
-                diff = f"-      {field}: {release}/v0.5.0/{asset}\n+      {field}: {release}/v0.6.0/{asset}"
-                files = [{"filename": "snap/snapcraft.yaml", "patch": diff}]
-                self.assertEqual(orchestrator.lab_test_dependencies(files), ["llama.cpp"])
+        self.assertEqual(
+            orchestrator.lab_test_dependencies(LLAMA_SNAPCRAFT.replace("b11643", "b11408"), LLAMA_SNAPCRAFT),
+            ["llama.cpp"],
+        )
 
     def test_renovate_openvino_release_update(self):
         release = "https://github.com/openvinotoolkit/model_server/releases/download"
         asset = "ovms_ubuntu24_2026.2.0_python_off.tar.gz"
-        diff = f"-    source: {release}/v2026.2/{asset}\n+    source: {release}/v2026.2.1/{asset}"
-        files = [{"filename": "snap/snapcraft.yaml", "patch": diff}]
-        self.assertEqual(orchestrator.lab_test_dependencies(files), ["openvino"])
+        before = f"parts:\n  engine:\n    source: {release}/v2026.2/{asset}"
+        self.assertEqual(orchestrator.lab_test_dependencies(before, before.replace("/v2026.2/", "/v2026.2.1/")),
+                         ["openvino"])
 
     def test_source_tag_with_unchanged_runtime_source(self):
-        for part in ("cli-intel-opencl-icd", "intel-opencl-icd", "intel-compute-runtime"):
-            with self.subTest(part=part):
-                diff = TAG_PATCH.replace("cli-intel-opencl-icd", part)
-                files = [{"filename": "snap/snapcraft.yaml", "patch": diff}]
-                self.assertEqual(orchestrator.lab_test_dependencies(files), ["intel-compute-runtime"])
+        before = TAG_SNAPCRAFT.replace("26.22.38646.4", "26.01.36711.4")
+        self.assertEqual(orchestrator.lab_test_dependencies(before, TAG_SNAPCRAFT),
+                         ["intel-compute-runtime"])
+
+    def test_tag_matches_aliased_source_after_tag(self):
+        contents = """parts:
+  engine:
+    source-tag: v2
+    plugin: nil
+    source: &upstream https://github.com/ggml-org/llama.cpp.git
+  helper: {source: *upstream}
+"""
+        self.assertEqual(orchestrator.lab_test_dependencies(contents.replace("v2", "v1"), contents), ["llama.cpp"])
+        aliased_tag = contents.replace("helper: {source: *upstream}", "helper: {source: *upstream, source-tag: v3}")
+        self.assertEqual(orchestrator.lab_test_dependencies(contents, aliased_tag), ["llama.cpp"])
+
+    def test_tag_ignores_nested_and_neighboring_sources(self):
+        contents = """parts:
+  engine:
+    source: https://github.com/ggml-org/llama.cpp.git
+    source-tag: v3
+  other:
+    override-build: |
+      source: openvino
+    source: https://example.com/other.git
+    source-tag: v2
+"""
+        self.assertEqual(orchestrator.lab_test_dependencies(contents.replace("v2", "v1"), contents), [])
 
     def test_ignores_renovate_modelctl_and_webui_release_updates(self):
         for package, asset in [
@@ -222,25 +233,27 @@ class TestLabTestDependencies(unittest.TestCase):
         ]:
             with self.subTest(package=package):
                 release = f"https://github.com/canonical/{package}/releases/download"
-                diff = f"-    source: {release}/v1.0.0/{asset}\n+    source: {release}/v1.1.0/{asset}"
-                files = [{"filename": "snap/snapcraft.yaml", "patch": diff}]
-                self.assertEqual(orchestrator.lab_test_dependencies(files), [])
+                before = f"parts:\n  tool:\n    source: {release}/v1.0.0/{asset}"
+                self.assertEqual(orchestrator.lab_test_dependencies(before, before.replace("v1.0.0", "v1.1.0")), [])
 
-    def test_ignores_unrelated_context_and_missing_patch(self):
-        files = [{"filename": "snap/snapcraft.yaml", "patch": OTHER_PATCH}]
-        self.assertEqual(orchestrator.lab_test_dependencies(files), [])
-        self.assertEqual(orchestrator.lab_test_dependencies([{"filename": "snap/snapcraft.yaml"}]), [])
+    def test_ignores_formatting_and_unrelated_properties(self):
+        before = "parts:\n  engine: {source: https://example.com/llama.cpp, source-tag: v1, plugin: nil}"
+        after = 'parts:\n  engine:\n    plugin: dump\n    source-tag: "v1"\n    source: https://example.com/llama.cpp'
+        self.assertEqual(orchestrator.lab_test_dependencies(before, after), [])
 
-    def test_source_context_does_not_leak_to_other_keys_or_hunks(self):
-        for change in [
-            "-    plugin: make\n+    plugin: dump",
-            "@@ -90,1 +90,1 @@\n-    source-tag: v1\n+    source-tag: v2",
-        ]:
-            files = [{
-                "filename": "snap/snapcraft.yaml",
-                "patch": "     source: https://github.com/canonical/intel-compute-runtime-bundle.git\n" + change,
-            }]
-            self.assertEqual(orchestrator.lab_test_dependencies(files), [])
+    def test_matches_changed_source_url_against_old_and_new_sources(self):
+        before = "parts:\n  engine:\n    source-url: https://example.com/llama.cpp"
+        after = before.replace("llama.cpp", "openvino")
+        self.assertEqual(orchestrator.lab_test_dependencies(before, after), ["llama.cpp", "openvino"])
+
+    def test_matches_removed_source_tag(self):
+        before = "parts:\n  engine: {source: https://example.com/llama.cpp, source-tag: v1}"
+        after = before.replace(", source-tag: v1", "")
+        self.assertEqual(orchestrator.lab_test_dependencies(before, after), ["llama.cpp"])
+
+    def test_invalid_yaml_is_not_treated_as_no_match(self):
+        with self.assertRaisesRegex(ValueError, "invalid Snapcraft YAML"):
+            orchestrator.lab_test_dependencies(TAG_SNAPCRAFT, "parts: [")
 
 
 class TestTrigger(unittest.TestCase):
@@ -345,6 +358,27 @@ class TestEvaluateChecks(unittest.TestCase):
 
 
 class TestProcess(unittest.TestCase):
+    def test_compares_snapcraft_at_merge_base_and_head_without_patch(self):
+        filename = "snap/snapcraft.yaml"
+        github = FakeGitHub(files=[{"filename": filename, "status": "modified"}])
+        responses = {
+            f"/repos/{REPO}/compare/{BASE_SHA}...{SHA}?per_page=1": {"merge_base_commit": {"sha": MERGE_BASE_SHA}},
+            f"/repos/{REPO}/contents/{filename}?ref={MERGE_BASE_SHA}":
+                contents_payload(TAG_SNAPCRAFT.replace("26.22.38646.4", "26.01.36711.4")),
+            f"/repos/{REPO}/contents/{filename}?ref={SHA}": contents_payload(TAG_SNAPCRAFT),
+        }
+        with patch.object(github, "get", side_effect=responses.__getitem__) as get:
+            result = Orchestrator(github, dry_run=True).process(REPO, make_pr())
+        self.assertEqual(result, "label")
+        self.assertEqual([call.args[0] for call in get.call_args_list], list(responses))
+
+    def test_does_not_fetch_source_files_when_only_unrelated_files_changed(self):
+        github = FakeGitHub(files=[{"filename": "README.md", "status": "modified"}])
+        with patch.object(github, "get") as get:
+            result = Orchestrator(github, dry_run=True).process(REPO, make_pr())
+        self.assertEqual(result, "skip-no-lab-test-dependencies")
+        get.assert_not_called()
+
     def setUp(self):
         clock = patch.object(orchestrator, "datetime", wraps=datetime)
         self.addCleanup(clock.stop)
@@ -547,9 +581,10 @@ class TestProcess(unittest.TestCase):
 
     def test_rerun_starting_during_evaluation_prevents_merge(self):
         github = FakeGitHub(comments=[marker(run_id=100)], runs=[workflow_run()])
-        with patch.object(github, "get", side_effect=[
-            workflow_run(), workflow_run(run_attempt=2, status="queued", conclusion=None),
-        ]):
+        run_responses = iter([workflow_run(), workflow_run(run_attempt=2, status="queued", conclusion=None)])
+        original_get = github.get
+        with patch.object(github, "get", side_effect=lambda path:
+                          next(run_responses) if "/actions/runs/" in path else original_get(path)):
             self.assertEqual(self.process(github), "wait")
         self.assertFalse(any(call[0] == "PUT" for call in github.calls))
         self.assertIn("\nWorkflow state: queued.", github.comments[0]["body"])

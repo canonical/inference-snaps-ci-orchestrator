@@ -1,3 +1,4 @@
+import base64
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -42,7 +43,7 @@ class TriggerReconciliationTests(unittest.TestCase):
 
     def get_all(self, path, key=None):
         if path == self.pull + "/files":
-            return [{"filename": "snap/snapcraft.yaml", "patch": "+source: model_server"}]
+            return [{"filename": "snap/snapcraft.yaml", "status": "added"}]
         if path == self.issue + "/comments":
             return self.older_comments + ([self.comment] if self.comment else [])
         if path == self.issue + "/timeline":
@@ -54,6 +55,9 @@ class TriggerReconciliationTests(unittest.TestCase):
         raise AssertionError(path)
 
     def get(self, path):
+        if path == f"/repos/{self.repo}/contents/snap/snapcraft.yaml?ref={self.sha}":
+            contents = b"parts:\n  engine:\n    source: https://example.com/model_server"
+            return {"encoding": "base64", "content": base64.b64encode(contents).decode()}
         if path == self.pull:
             return self.pr
         if path.endswith("/actions/runs/42"):
@@ -310,8 +314,8 @@ class TriggerReconciliationTests(unittest.TestCase):
         self.assertEqual(self.label_requests, 1)
 
     def test_changed_head_never_receives_stale_label(self):
-        self.github.get.side_effect = None
-        self.github.get.return_value = {**self.pr, "head": {"sha": "b" * 40}}
+        current_pr = {**self.pr, "head": {"sha": "b" * 40}}
+        self.github.get.side_effect = lambda path: current_pr if path == self.pull else self.get(path)
         self.assertEqual(self.poll(), "wait")
         self.assertEqual(self.state().state, "ready-to-label")
         self.assertEqual(self.label_requests, 0)
