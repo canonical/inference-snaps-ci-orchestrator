@@ -1,0 +1,37 @@
+name: Run CI Orchestrator
+
+on:
+  schedule:
+    - cron: "34 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Only log the actions, without labelling or merging PRs
+        type: boolean
+        default: true
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  orchestrator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install -r requirements.txt
+
+      - name: Run orchestrator
+        env:
+          # Token with write access to the PRs of the snap repos
+          GITHUB_TOKEN: ${{ secrets.ORCHESTRATOR_TOKEN }}
+          # Only an explicit false enables writes on scheduled runs.
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry-run) || vars.DRY_RUN || 'true' }}
+        run: python3 orchestrator.py
