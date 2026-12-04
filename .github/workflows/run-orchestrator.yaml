@@ -20,7 +20,7 @@ permissions:
 jobs:
   orchestrator:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -34,5 +34,4 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.ORCHESTRATOR_TOKEN }}
           # Only an explicit false enables writes on scheduled runs.
           DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.dry-run) || vars.DRY_RUN || 'true' }}
-        # One more attempt covers failures the in-process retries could not; state lives in PR comments, so reruns are safe.
-        run: python3 orchestrator.py || { echo "::warning::Orchestrator failed; retrying once"; sleep 30; python3 orchestrator.py; }
+        run: python3 orchestrator.py
