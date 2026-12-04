@@ -19,6 +19,7 @@ import base64
 import json
 import logging
 import os
+import random
 import re
 import sys
 import urllib.parse
@@ -650,7 +651,11 @@ def main(argv=None):
         log.error("GITHUB_TOKEN is not set")
         return 1
 
-    repos = args.repo or repos_from_catalog(fetch_catalog(args.catalog_url))
+    repos = args.repo
+    if not repos:
+        repos = repos_from_catalog(fetch_catalog(args.catalog_url))
+        # A scan can end early (rate limit, timeout); random order keeps the same repos from always being last.
+        random.shuffle(repos)
     log.info("Scanning %d repos%s", len(repos), " (dry run)" if args.dry_run else "")
     errors = Orchestrator(
         GitHub(token), args.dry_run, args.merge_method, orchestrator_run_url=actions_run_url(os.environ),
