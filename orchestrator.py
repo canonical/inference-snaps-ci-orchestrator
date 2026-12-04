@@ -48,6 +48,7 @@ RETRY_BASE_DELAY = 2.0
 RETRYABLE_STATUSES = {408, 429}  # In addition to every 5xx status.
 # Longest server-requested wait (Retry-After / rate-limit reset) that is worth sleeping through.
 MAX_RETRY_WAIT = 60.0
+RATE_LIMIT_BASE_DELAY = 60.0
 # Transient failures tolerated per run before the run is reported as failed.
 MAX_TRANSIENT_ERRORS = 2
 # HTTPError and TimeoutError are subclasses of OSError; RemoteDisconnected is not wrapped by urllib.
@@ -84,6 +85,10 @@ PASSED = "passed"
 log = logging.getLogger("orchestrator")
 
 
+class RateLimitDeferred(Exception):
+    """No more GitHub requests should be made during this scan."""
+
+
 class GitHub:
     """Minimal GitHub REST API client."""
 
@@ -110,6 +115,8 @@ class GitHub:
             return _with_retries(lambda: self._send(request), retryable=retryable, what=what)
         except NETWORK_ERRORS as error:
             error.add_note(what)
+            if is_rate_limit(error):
+                raise RateLimitDeferred(describe(error)) from error
             raise
 
     @staticmethod
@@ -212,11 +219,13 @@ def server_wait(error):
         return None
     headers = error.headers or {}
     if headers.get("Retry-After") is not None:
-        return parse_retry_after(headers["Retry-After"])
+        delay = parse_retry_after(headers["Retry-After"])
+        if delay is not None:
+            return delay
     if headers.get("X-RateLimit-Remaining") == "0":
         try:
-            delay = float(headers["X-RateLimit-Reset"]) - time.time() + 1
-        except (KeyError, ValueError):
+            delay = float(headers.get("X-RateLimit-Reset")) - time.time() + 1
+        except (TypeError, ValueError):
             return None
         return max(delay, 0.0) if math.isfinite(delay) else None
     return None
@@ -236,8 +245,11 @@ def _with_retries(func, attempts=REQUEST_ATTEMPTS, retryable=is_transient, what=
                 raise
             delay = server_wait(error)
             if delay is None:
-                delay = RETRY_BASE_DELAY * 2 ** (attempt - 1) * random.uniform(0.5, 1.5)
-            elif delay > MAX_RETRY_WAIT:
+                if is_rate_limit(error):
+                    delay = RATE_LIMIT_BASE_DELAY * 2 ** (attempt - 1)
+                else:
+                    delay = RETRY_BASE_DELAY * 2 ** (attempt - 1) * random.uniform(0.5, 1.5)
+            if delay > MAX_RETRY_WAIT:
                 raise
             log.warning("Transient error on %s (%s); retrying in %.1fs (attempt %d/%d)",
                         what or "request", error, delay, attempt, attempts)
@@ -254,10 +266,22 @@ def is_rate_limit(error):
     if not isinstance(error, urllib.error.HTTPError):
         return False
     headers = error.headers or {}
-    return error.code == 429 or (
-        error.code == 403
-        and (headers.get("Retry-After") is not None or headers.get("X-RateLimit-Remaining") == "0")
-    )
+    if error.code == 429:
+        return True
+    if error.code != 403:
+        return False
+    if headers.get("Retry-After") is not None or headers.get("X-RateLimit-Remaining") == "0":
+        return True
+    # GitHub sometimes identifies secondary limits only in the JSON message.
+    # The response stream is consumable, so retain the result for later handlers.
+    if not hasattr(error, "_secondary_rate_limit"):
+        try:
+            payload = json.loads(error.read(65536))
+        except (*NETWORK_ERRORS, ValueError):
+            payload = None
+        message = payload.get("message") if isinstance(payload, dict) else None
+        error._secondary_rate_limit = isinstance(message, str) and "secondary rate limit" in message.lower()
+    return error._secondary_rate_limit
 
 
 def fetch_catalog(url=CATALOG_URL):
@@ -466,17 +490,21 @@ class Orchestrator:
                 log.error(message, *args, describe(error))
                 errors += 1
 
-        for repo in repos:
-            try:
-                pulls = self.github.get_all(f"/repos/{repo}/pulls?state=open")
-            except (*NETWORK_ERRORS, ValueError) as e:
-                record("%s: failed to list PRs: %s", repo, error=e)
-                continue
-            for pr in pulls:
+        try:
+            for repo in repos:
                 try:
-                    self.process(repo, pr)
+                    pulls = self.github.get_all(f"/repos/{repo}/pulls?state=open")
                 except (*NETWORK_ERRORS, ValueError) as e:
-                    record("%s#%s: %s", repo, pr["number"], error=e)
+                    record("%s: failed to list PRs: %s", repo, error=e)
+                    continue
+                for pr in pulls:
+                    try:
+                        self.process(repo, pr)
+                    except (*NETWORK_ERRORS, ValueError) as e:
+                        record("%s#%s: %s", repo, pr["number"], error=e)
+        except RateLimitDeferred as error:
+            log.warning("GitHub rate limit; deferring the rest of the scan to the next run: %s", error)
+            transient += 1
         if transient > MAX_TRANSIENT_ERRORS:
             log.error("%d transient errors exceeded the tolerated %d", transient, MAX_TRANSIENT_ERRORS)
             errors += transient

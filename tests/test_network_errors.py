@@ -12,8 +12,8 @@ from unittest import mock
 import orchestrator
 
 
-def http_error(code, headers=None):
-    return urllib.error.HTTPError("https://x", code, "err", headers or {}, io.BytesIO(b""))
+def http_error(code, headers=None, body=b""):
+    return urllib.error.HTTPError("https://x", code, "err", headers, io.BytesIO(body))
 
 
 class RetryTests(unittest.TestCase):
@@ -91,9 +91,38 @@ class RetryTests(unittest.TestCase):
         client = orchestrator.GitHub("t")
         error = http_error(429, {"Retry-After": str(int(orchestrator.MAX_RETRY_WAIT) + 1)})
         with mock.patch.object(orchestrator.GitHub, "_send", side_effect=error) as send:
-            with self.assertRaises(urllib.error.HTTPError):
-                client.get("/x")
+            errors = orchestrator.Orchestrator(client).run(["a/b", "a/c"])
+        self.assertEqual(errors, 0)
         self.assertEqual(send.call_count, 1)
+        self.sleep.assert_not_called()
+
+    def test_exhausted_short_rate_limit_stops_scan(self):
+        error = http_error(429, {"Retry-After": "1"})
+        with mock.patch.object(orchestrator.GitHub, "_send", side_effect=error) as send:
+            errors = orchestrator.Orchestrator(orchestrator.GitHub("t")).run(["a/b", "a/c"])
+        self.assertEqual(errors, 0)
+        self.assertEqual(send.call_count, orchestrator.REQUEST_ATTEMPTS)
+        self.assertTrue(all(call.args[0].full_url.endswith("/repos/a/b/pulls?state=open&per_page=100")
+                            for call in send.call_args_list))
+
+    def test_rate_limit_without_timing_waits_a_minute(self):
+        headers = http.client.HTTPMessage()
+        headers["X-RateLimit-Remaining"] = "0"  # No reset header.
+        for error in (http_error(429), http_error(403, headers),
+                      http_error(403, body=b'{"message":"You have exceeded a secondary rate limit."}')):
+            with self.subTest(error=error), mock.patch.object(
+                orchestrator.GitHub, "_send", side_effect=[error, ({"ok": 1}, "")]
+            ):
+                self.sleep.reset_mock()
+                self.assertEqual(orchestrator.GitHub("t").get("/x"), {"ok": 1})
+                self.sleep.assert_called_once_with(60)
+
+    def test_body_only_secondary_limit_on_write_defers_without_retry(self):
+        error = http_error(403, body=b'{"message":"You have exceeded a secondary rate limit."}')
+        with mock.patch.object(orchestrator.GitHub, "_send", side_effect=error) as send:
+            with self.assertRaises(orchestrator.RateLimitDeferred):
+                orchestrator.GitHub("t").post("/repos/a/b/issues/1/labels", {"labels": ["trigger-tests"]})
+        send.assert_called_once()
         self.sleep.assert_not_called()
 
     def test_write_is_retried_only_when_never_sent(self):
