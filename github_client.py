@@ -228,7 +228,13 @@ class GitHub:
     def graphql(self, query, variables):
         response = self.post("/graphql", {"query": query, "variables": variables})
         if response.get("errors"):
-            messages = "; ".join(error["message"] for error in response["errors"])
+            errors = response["errors"]
+            messages = "; ".join(error["message"] for error in errors)
+            # GitHub can report primary and secondary limits in an HTTP 200 response.
+            if any(error.get("type") == "RATE_LIMITED" for error in errors) or any(
+                marker in messages.lower() for marker in ("secondary rate limit", "api rate limit exceeded")
+            ):
+                raise RateLimitDeferred(f"POST {self.api_url}/graphql: {messages}")
             raise ValueError(f"GitHub GraphQL: {messages}")
         return response["data"]
 

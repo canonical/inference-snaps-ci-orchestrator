@@ -142,6 +142,27 @@ class RetryTests(unittest.TestCase):
         with mock.patch.object(github_client.GitHub, "_send", side_effect=send):
             self.assertEqual(client.post("/x", {}), {"id": 1})
 
+    def test_graphql_rate_limit_in_success_response_defers_scan(self):
+        client = github_client.GitHub("t")
+        for error in (
+            {"type": "RATE_LIMITED", "message": "Quota exhausted"},
+            {"message": "API rate limit exceeded for user."},
+            {"message": "You have exceeded a secondary rate limit."},
+        ):
+            response = {"data": None, "errors": [{"message": "Another error"}, error]}
+            with self.subTest(error=error), mock.patch.object(client, "_send", return_value=(response, "")) as send:
+                with self.assertRaisesRegex(github_client.RateLimitDeferred, "POST https://api.github.com/graphql"):
+                    client.graphql("query { viewer { login } }", {})
+                send.assert_called_once()
+                self.sleep.assert_not_called()
+
+    def test_other_graphql_errors_do_not_defer_scan(self):
+        client = github_client.GitHub("t")
+        response = {"errors": [{"type": "FORBIDDEN", "message": "Permission denied"}]}
+        with mock.patch.object(client, "_send", return_value=(response, "")):
+            with self.assertRaisesRegex(ValueError, "GitHub GraphQL: Permission denied"):
+                client.graphql("query { viewer { login } }", {})
+
     def test_write_timeout_is_not_retried(self):
         client = github_client.GitHub("t")
         with mock.patch.object(github_client.GitHub, "_send", side_effect=TimeoutError()) as send:

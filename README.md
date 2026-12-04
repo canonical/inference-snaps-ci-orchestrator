@@ -16,7 +16,8 @@ The [Run CI Orchestrator](.github/workflows/run-orchestrator.yaml) workflow call
 When GitHub rate-limits a read, the orchestrator honors `Retry-After` or the
 quota reset time. If there is no such hint, the required wait exceeds one
 minute, the read runs out of attempts, or a write is rate-limited, it defers the
-rest of the scan to the next scheduled run.
+rest of the scan to the next scheduled run. A rate limit reported in a GraphQL
+response also defers the scan, even when the HTTP status is 200.
 
 ## Development
 
