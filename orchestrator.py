@@ -102,7 +102,12 @@ class GitHub:
         # Failed writes may have been applied, which callers reconcile, so only reads are retried
         # on errors; writes are retried only when the request provably never reached the server.
         retryable = is_transient if method == "GET" else request_not_sent
-        return _with_retries(lambda: self._send(request), retryable=retryable)
+        what = f"{method} {url}"
+        try:
+            return _with_retries(lambda: self._send(request), retryable=retryable, what=what)
+        except NETWORK_ERRORS as error:
+            error.add_note(what)
+            raise
 
     @staticmethod
     def _send(request):
@@ -190,7 +195,12 @@ def server_wait(error):
     return None
 
 
-def _with_retries(func, attempts=REQUEST_ATTEMPTS, retryable=is_transient):
+def describe(error):
+    """The error message followed by the failed request, when known."""
+    return " ".join([str(error), *getattr(error, "__notes__", [])])
+
+
+def _with_retries(func, attempts=REQUEST_ATTEMPTS, retryable=is_transient, what=None):
     for attempt in range(1, attempts + 1):
         try:
             return func()
@@ -202,7 +212,8 @@ def _with_retries(func, attempts=REQUEST_ATTEMPTS, retryable=is_transient):
                 delay = RETRY_BASE_DELAY * 2 ** (attempt - 1) * random.uniform(0.5, 1.5)
             elif delay > MAX_RETRY_WAIT:
                 raise
-            log.warning("Transient error (%s); retrying in %.1fs (attempt %d/%d)", error, delay, attempt, attempts)
+            log.warning("Transient error on %s (%s); retrying in %.1fs (attempt %d/%d)",
+                        what or "request", error, delay, attempt, attempts)
             time.sleep(delay)
 
 
@@ -422,10 +433,10 @@ class Orchestrator:
         def record(message, *args, error):
             nonlocal errors, transient
             if is_transient(error):
-                log.warning(message + " (transient)", *args, error)
+                log.warning(message + " (transient)", *args, describe(error))
                 transient += 1
             else:
-                log.error(message, *args, error)
+                log.error(message, *args, describe(error))
                 errors += 1
 
         for repo in repos:
@@ -629,7 +640,7 @@ class Orchestrator:
         except NETWORK_ERRORS as error:
             if not uncertain_write(error):
                 raise
-            log.warning("%s: trigger comment POST uncertain (%s); checking for the saved comment", ref, error)
+            log.warning("%s: trigger comment POST uncertain (%s); checking for the saved comment", ref, describe(error))
             trigger = find_trigger(self.github.get_all(comments_path), sha)
             if trigger is None:
                 raise
@@ -660,7 +671,7 @@ class Orchestrator:
                     {"ids": batch},
                 )
             except (*NETWORK_ERRORS, ValueError) as error:
-                log.warning("%s: could not read older comment visibility: %s", ref, error)
+                log.warning("%s: could not read older comment visibility: %s", ref, describe(error))
                 continue
             for node_id, node in zip(batch, data["nodes"]):
                 if node and node["isMinimized"]:
@@ -680,7 +691,7 @@ class Orchestrator:
                     if not data["minimizeComment"]["minimizedComment"]["isMinimized"]:
                         raise ValueError("GitHub did not minimize the comment")
                 except (*NETWORK_ERRORS, ValueError) as error:
-                    log.warning("%s: could not minimize comment %s: %s", ref, node_id, error)
+                    log.warning("%s: could not minimize comment %s: %s", ref, node_id, describe(error))
 
     def reconcile_label(self, repo, pr, ref, trigger, jobs_pending):
         if trigger.state == "needs-triage":
@@ -743,7 +754,7 @@ class Orchestrator:
         except NETWORK_ERRORS as error:
             if is_rate_limit(error):
                 # The saved intent lets a later run reconcile without another write now.
-                log.warning("%s: GitHub rate-limited the label request; deferring to a later run: %s", ref, error)
+                log.warning("%s: GitHub rate-limited the label request; deferring to a later run: %s", ref, describe(error))
                 return "wait"
             if not uncertain_write(error):
                 self.label_triage(repo, trigger, ref, f"label request rejected: {error}")

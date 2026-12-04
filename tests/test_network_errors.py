@@ -114,6 +114,13 @@ class RetryTests(unittest.TestCase):
                 client.post("/x", {})
         self.assertEqual(send.call_count, 1)
 
+    def test_final_error_names_the_failed_request(self):
+        client = orchestrator.GitHub("t")
+        with mock.patch.object(orchestrator.GitHub, "_send", side_effect=http_error(502)):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                client.get("/repos/a/b/pulls/1")
+        self.assertIn("GET https://api.github.com/repos/a/b/pulls/1", orchestrator.describe(caught.exception))
+
     def test_rate_limit_is_transient(self):
         self.assertTrue(orchestrator.is_transient(http_error(429)))
         self.assertTrue(orchestrator.is_transient(http_error(403, {"Retry-After": "5"})))
