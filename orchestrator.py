@@ -172,6 +172,8 @@ def is_transient(error):
     """Whether an error is a temporary network, rate-limit or GitHub availability problem."""
     if isinstance(error, urllib.error.HTTPError):
         return error.code in RETRYABLE_STATUSES or error.code == 408 or is_rate_limit(error)
+    if isinstance(error, http.client.InvalidURL):
+        return False  # A malformed URL never succeeds on retry.
     # A bad certificate is a permanent configuration problem; urllib wraps it in URLError.
     cause = error.reason if isinstance(error, urllib.error.URLError) else error
     if isinstance(cause, ssl.SSLCertVerificationError):

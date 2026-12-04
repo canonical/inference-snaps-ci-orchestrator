@@ -150,6 +150,16 @@ class RetryTests(unittest.TestCase):
                 client.get("/x")
         self.assertEqual(send.call_count, 1)
 
+    def test_invalid_url_is_permanent(self):
+        self.assertFalse(orchestrator.is_transient(http.client.InvalidURL("bad url")))
+        errors = self.run_with(http.client.InvalidURL("bad url"))
+        self.assertEqual(errors, 1)
+
+    def run_with(self, error):
+        github = mock.Mock()
+        github.get_all.side_effect = error
+        return orchestrator.Orchestrator(github).run(["a/b c"])
+
     def test_rate_limit_is_transient(self):
         self.assertTrue(orchestrator.is_transient(http_error(429)))
         self.assertTrue(orchestrator.is_transient(http_error(403, {"Retry-After": "5"})))
