@@ -1,6 +1,8 @@
+import email.utils
 import http.client
 import io
 import socket
+import ssl
 import time
 import unittest
 import urllib.error
@@ -120,6 +122,33 @@ class RetryTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as caught:
                 client.get("/repos/a/b/pulls/1")
         self.assertIn("GET https://api.github.com/repos/a/b/pulls/1", orchestrator.describe(caught.exception))
+
+    def test_retry_after_http_date_is_parsed_and_capped(self):
+        client = orchestrator.GitHub("t")
+        future = email.utils.formatdate(time.time() + 120, usegmt=True)
+        error = http_error(503, {"Retry-After": future})
+        with mock.patch.object(orchestrator.GitHub, "_send", side_effect=error) as send:
+            with self.assertRaises(urllib.error.HTTPError):
+                client.get("/x")
+        self.assertEqual(send.call_count, 1)
+
+    def test_retry_after_http_date_sets_the_delay(self):
+        future = email.utils.formatdate(time.time() + 30, usegmt=True)
+        delay = orchestrator.server_wait(http_error(503, {"Retry-After": future}))
+        self.assertAlmostEqual(delay, 30, delta=2)
+
+    def test_garbage_retry_after_falls_back_to_backoff(self):
+        self.assertIsNone(orchestrator.server_wait(http_error(503, {"Retry-After": "soon"})))
+
+    def test_certificate_errors_are_permanent(self):
+        cert = ssl.SSLCertVerificationError("certificate verify failed")
+        self.assertFalse(orchestrator.is_transient(urllib.error.URLError(cert)))
+        self.assertFalse(orchestrator.is_transient(cert))
+        client = orchestrator.GitHub("t")
+        with mock.patch.object(orchestrator.GitHub, "_send", side_effect=urllib.error.URLError(cert)) as send:
+            with self.assertRaises(urllib.error.URLError):
+                client.get("/x")
+        self.assertEqual(send.call_count, 1)
 
     def test_rate_limit_is_transient(self):
         self.assertTrue(orchestrator.is_transient(http_error(429)))

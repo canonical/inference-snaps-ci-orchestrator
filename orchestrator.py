@@ -16,6 +16,7 @@ On every run this script:
 
 import argparse
 import base64
+import email.utils
 import http.client
 import json
 import logging
@@ -23,6 +24,7 @@ import os
 import random
 import re
 import socket
+import ssl
 import sys
 import time
 import urllib.error
@@ -170,6 +172,10 @@ def is_transient(error):
     """Whether an error is a temporary network, rate-limit or GitHub availability problem."""
     if isinstance(error, urllib.error.HTTPError):
         return error.code in RETRYABLE_STATUSES or error.code == 408 or is_rate_limit(error)
+    # A bad certificate is a permanent configuration problem; urllib wraps it in URLError.
+    cause = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(cause, ssl.SSLCertVerificationError):
+        return False
     return isinstance(error, NETWORK_ERRORS)
 
 
@@ -180,18 +186,33 @@ def request_not_sent(error):
     )
 
 
+def parse_retry_after(value):
+    """Parse a Retry-After header, which is either delay-seconds or an HTTP-date."""
+    try:
+        return max(float(value), 0.0)
+    except ValueError:
+        pass
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max((when - datetime.now(timezone.utc)).total_seconds(), 0.0)
+
+
 def server_wait(error):
     """Seconds the server asked us to wait (Retry-After or rate-limit reset), if any."""
     if not isinstance(error, urllib.error.HTTPError):
         return None
     headers = error.headers or {}
-    try:
-        if headers.get("Retry-After") is not None:
-            return max(float(headers["Retry-After"]), 0.0)
-        if headers.get("X-RateLimit-Remaining") == "0" and headers.get("X-RateLimit-Reset") is not None:
+    if headers.get("Retry-After") is not None:
+        return parse_retry_after(headers["Retry-After"])
+    if headers.get("X-RateLimit-Remaining") == "0":
+        try:
             return max(float(headers["X-RateLimit-Reset"]) - time.time() + 1, 0.0)
-    except ValueError:
-        pass
+        except (KeyError, ValueError):
+            pass
     return None
 
 
