@@ -20,6 +20,7 @@ import email.utils
 import http.client
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -191,9 +192,11 @@ def request_not_sent(error):
 def parse_retry_after(value):
     """Parse a Retry-After header, which is either delay-seconds or an HTTP-date."""
     try:
-        return max(float(value), 0.0)
+        seconds = float(value)
     except ValueError:
-        pass
+        seconds = None
+    if seconds is not None:
+        return max(seconds, 0.0) if math.isfinite(seconds) else None
     try:
         when = email.utils.parsedate_to_datetime(value)
     except (TypeError, ValueError):
@@ -212,9 +215,10 @@ def server_wait(error):
         return parse_retry_after(headers["Retry-After"])
     if headers.get("X-RateLimit-Remaining") == "0":
         try:
-            return max(float(headers["X-RateLimit-Reset"]) - time.time() + 1, 0.0)
+            delay = float(headers["X-RateLimit-Reset"]) - time.time() + 1
         except (KeyError, ValueError):
-            pass
+            return None
+        return max(delay, 0.0) if math.isfinite(delay) else None
     return None
 
 

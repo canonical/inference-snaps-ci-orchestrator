@@ -1,6 +1,7 @@
 import email.utils
 import http.client
 import io
+import math
 import socket
 import ssl
 import time
@@ -139,6 +140,26 @@ class RetryTests(unittest.TestCase):
 
     def test_garbage_retry_after_falls_back_to_backoff(self):
         self.assertIsNone(orchestrator.server_wait(http_error(503, {"Retry-After": "soon"})))
+
+    def test_non_finite_delays_fall_back_to_backoff(self):
+        for value in ("NaN", "inf", "-inf"):
+            self.assertIsNone(orchestrator.server_wait(http_error(503, {"Retry-After": value})), value)
+            limited = http_error(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": value})
+            self.assertIsNone(orchestrator.server_wait(limited), value)
+
+    def test_nan_retry_after_still_retries(self):
+        client = orchestrator.GitHub("t")
+        results = [http_error(503, {"Retry-After": "NaN"}), ({"ok": 1}, "")]
+
+        def send(_request):
+            result = results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with mock.patch.object(orchestrator.GitHub, "_send", side_effect=send):
+            self.assertEqual(client.get("/x"), {"ok": 1})
+        self.assertTrue(math.isfinite(self.sleep.call_args[0][0]))
 
     def test_certificate_errors_are_permanent(self):
         cert = ssl.SSLCertVerificationError("certificate verify failed")
