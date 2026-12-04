@@ -807,10 +807,6 @@ class Orchestrator:
         try:
             self.github.post(f"{issue_path}/labels", {"labels": [TRIGGER_LABEL]})
         except NETWORK_ERRORS as error:
-            if is_rate_limit(error):
-                # The saved intent lets a later run reconcile without another write now.
-                log.warning("%s: GitHub rate-limited the label request; deferring to a later run: %s", ref, describe(error))
-                return "wait"
             if not uncertain_write(error):
                 self.label_triage(repo, trigger, ref, f"label request rejected: {error}")
             raise
