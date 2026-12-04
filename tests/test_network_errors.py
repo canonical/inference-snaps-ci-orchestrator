@@ -1,5 +1,7 @@
 import http.client
 import io
+import socket
+import time
 import unittest
 import urllib.error
 from unittest import mock
@@ -7,8 +9,8 @@ from unittest import mock
 import orchestrator
 
 
-def http_error(code):
-    return urllib.error.HTTPError("https://x", code, "err", {}, io.BytesIO(b""))
+def http_error(code, headers=None):
+    return urllib.error.HTTPError("https://x", code, "err", headers or {}, io.BytesIO(b""))
 
 
 class RetryTests(unittest.TestCase):
@@ -51,6 +53,75 @@ class RetryTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError):
                 client.post("/x", {})
         self.assertEqual(send.call_count, 1)
+
+    def test_get_honours_retry_after(self):
+        client = orchestrator.GitHub("t")
+        results = [http_error(503, {"Retry-After": "7"}), ({"ok": 1}, "")]
+
+        def send(_request):
+            result = results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with mock.patch.object(orchestrator.GitHub, "_send", side_effect=send):
+            self.assertEqual(client.get("/x"), {"ok": 1})
+        self.sleep.assert_called_once_with(7.0)
+
+    def test_get_retries_primary_rate_limit_until_reset(self):
+        client = orchestrator.GitHub("t")
+        reset = str(int(time.time()) + 10)
+        limited = http_error(403, {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": reset})
+        results = [limited, ({"ok": 1}, "")]
+
+        def send(_request):
+            result = results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with mock.patch.object(orchestrator.GitHub, "_send", side_effect=send):
+            self.assertEqual(client.get("/x"), {"ok": 1})
+        self.assertAlmostEqual(self.sleep.call_args[0][0], 11, delta=2)
+
+    def test_get_does_not_wait_longer_than_the_cap(self):
+        client = orchestrator.GitHub("t")
+        error = http_error(429, {"Retry-After": str(int(orchestrator.MAX_RETRY_WAIT) + 1)})
+        with mock.patch.object(orchestrator.GitHub, "_send", side_effect=error) as send:
+            with self.assertRaises(urllib.error.HTTPError):
+                client.get("/x")
+        self.assertEqual(send.call_count, 1)
+        self.sleep.assert_not_called()
+
+    def test_write_is_retried_only_when_never_sent(self):
+        client = orchestrator.GitHub("t")
+        refused = urllib.error.URLError(ConnectionRefusedError())
+        results = [refused, socket_gaierror(), ({"id": 1}, "")]
+
+        def send(_request):
+            result = results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with mock.patch.object(orchestrator.GitHub, "_send", side_effect=send):
+            self.assertEqual(client.post("/x", {}), {"id": 1})
+
+    def test_write_timeout_is_not_retried(self):
+        client = orchestrator.GitHub("t")
+        with mock.patch.object(orchestrator.GitHub, "_send", side_effect=TimeoutError()) as send:
+            with self.assertRaises(TimeoutError):
+                client.post("/x", {})
+        self.assertEqual(send.call_count, 1)
+
+    def test_rate_limit_is_transient(self):
+        self.assertTrue(orchestrator.is_transient(http_error(429)))
+        self.assertTrue(orchestrator.is_transient(http_error(403, {"Retry-After": "5"})))
+        self.assertFalse(orchestrator.is_transient(http_error(403)))
+
+
+def socket_gaierror():
+    return urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))
 
 
 class RunTests(unittest.TestCase):

@@ -22,6 +22,7 @@ import logging
 import os
 import random
 import re
+import socket
 import sys
 import time
 import urllib.error
@@ -41,7 +42,9 @@ LAB_JOB_RE = re.compile(r"^trigger-tests / test(?: \(| /|$)")
 MAX_LABEL_ATTEMPTS = 3
 REQUEST_ATTEMPTS = 4
 RETRY_BASE_DELAY = 2.0
-RETRYABLE_STATUSES = {500, 502, 503, 504}
+RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+# Longest server-requested wait (Retry-After / rate-limit reset) that is worth sleeping through.
+MAX_RETRY_WAIT = 60.0
 # Transient failures tolerated per run before the run is reported as failed.
 MAX_TRANSIENT_ERRORS = 2
 # HTTPError and TimeoutError are subclasses of OSError; RemoteDisconnected is not wrapped by urllib.
@@ -96,9 +99,10 @@ class GitHub:
             request.add_header("Authorization", "Bearer " + self.token)
         if data is not None:
             request.add_header("Content-Type", "application/json")
-        # Only reads are retried; a failed write may have been applied, which callers reconcile.
-        attempts = REQUEST_ATTEMPTS if method == "GET" else 1
-        return _with_retries(lambda: self._send(request), attempts)
+        # Failed writes may have been applied, which callers reconcile, so only reads are retried
+        # on errors; writes are retried only when the request provably never reached the server.
+        retryable = is_transient if method == "GET" else request_not_sent
+        return _with_retries(lambda: self._send(request), retryable=retryable)
 
     @staticmethod
     def _send(request):
@@ -158,20 +162,46 @@ def parse_time(value):
 
 
 def is_transient(error):
-    """Whether an error is a temporary network or GitHub availability problem."""
+    """Whether an error is a temporary network, rate-limit or GitHub availability problem."""
     if isinstance(error, urllib.error.HTTPError):
-        return error.code in RETRYABLE_STATUSES or error.code == 408
+        return error.code in RETRYABLE_STATUSES or error.code == 408 or is_rate_limit(error)
     return isinstance(error, NETWORK_ERRORS)
 
 
-def _with_retries(func, attempts=REQUEST_ATTEMPTS):
+def request_not_sent(error):
+    """Whether the request provably never reached the server, so even a write is safe to retry."""
+    return isinstance(error, urllib.error.URLError) and isinstance(
+        error.reason, (ConnectionRefusedError, socket.gaierror),
+    )
+
+
+def server_wait(error):
+    """Seconds the server asked us to wait (Retry-After or rate-limit reset), if any."""
+    if not isinstance(error, urllib.error.HTTPError):
+        return None
+    headers = error.headers or {}
+    try:
+        if headers.get("Retry-After") is not None:
+            return max(float(headers["Retry-After"]), 0.0)
+        if headers.get("X-RateLimit-Remaining") == "0" and headers.get("X-RateLimit-Reset") is not None:
+            return max(float(headers["X-RateLimit-Reset"]) - time.time() + 1, 0.0)
+    except ValueError:
+        pass
+    return None
+
+
+def _with_retries(func, attempts=REQUEST_ATTEMPTS, retryable=is_transient):
     for attempt in range(1, attempts + 1):
         try:
             return func()
         except NETWORK_ERRORS as error:
-            if attempt == attempts or not is_transient(error):
+            if attempt == attempts or not retryable(error):
                 raise
-            delay = RETRY_BASE_DELAY * 2 ** (attempt - 1) * random.uniform(0.5, 1.5)
+            delay = server_wait(error)
+            if delay is None:
+                delay = RETRY_BASE_DELAY * 2 ** (attempt - 1) * random.uniform(0.5, 1.5)
+            elif delay > MAX_RETRY_WAIT:
+                raise
             log.warning("Transient error (%s); retrying in %.1fs (attempt %d/%d)", error, delay, attempt, attempts)
             time.sleep(delay)
 
