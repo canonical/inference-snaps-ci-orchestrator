@@ -6,6 +6,7 @@ import urllib.error
 from datetime import datetime
 from unittest.mock import patch
 
+import github_client
 import orchestrator
 from orchestrator import FAILED, PASSED, PENDING, Orchestrator
 
@@ -695,9 +696,9 @@ class TestMain(unittest.TestCase):
 class TestPagination(unittest.TestCase):
     def test_next_link(self):
         header = '<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=5>; rel="last"'
-        self.assertEqual(orchestrator._next_link(header), "https://api.github.com/x?page=2")
-        self.assertIsNone(orchestrator._next_link('<https://api.github.com/x?page=1>; rel="prev"'))
-        self.assertIsNone(orchestrator._next_link(""))
+        self.assertEqual(github_client.next_link(header), "https://api.github.com/x?page=2")
+        self.assertIsNone(github_client.next_link('<https://api.github.com/x?page=1>; rel="prev"'))
+        self.assertIsNone(github_client.next_link(""))
 
     def test_all_pages_of_wrapped_results(self):
         github = orchestrator.GitHub("test-token")

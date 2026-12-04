@@ -16,19 +16,11 @@ On every run this script:
 
 import argparse
 import base64
-import email.utils
-import http.client
 import json
 import logging
-import math
 import os
-import random
 import re
-import socket
-import ssl
 import sys
-import time
-import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -36,23 +28,25 @@ from datetime import datetime, timedelta, timezone
 
 import yaml
 
+from github_client import (
+    API_ERRORS,
+    NETWORK_ERRORS,
+    GitHub,
+    RateLimitDeferred,
+    describe,
+    is_transient,
+    uncertain_write,
+    with_retries,
+)
+
 CATALOG_URL = "https://canonical.github.io/inference-snaps-admin/onboarded-snaps.json"
-GITHUB_API_URL = "https://api.github.com"
 TRIGGER_LABEL = "trigger-tests"
 RENOVATE_AUTHORS = {"renovate[bot]"}
 LAB_WORKFLOW = ".github/workflows/pr-label.yaml"
 LAB_JOB_RE = re.compile(r"^trigger-tests / test(?: \(| /|$)")
 MAX_LABEL_ATTEMPTS = 3
-REQUEST_ATTEMPTS = 4
-RETRY_BASE_DELAY = 2.0
-RETRYABLE_STATUSES = {408, 429}  # In addition to every 5xx status.
-# Longest server-requested wait (Retry-After / rate-limit reset) that is worth sleeping through.
-MAX_RETRY_WAIT = 60.0
-RATE_LIMIT_BASE_DELAY = 60.0
 # Transient failures tolerated per run before the run is reported as failed.
 MAX_TRANSIENT_ERRORS = 2
-# HTTPError and TimeoutError are subclasses of OSError; RemoteDisconnected is not wrapped by urllib.
-NETWORK_ERRORS = (OSError, http.client.HTTPException)
 LABEL_RETRY_GRACE = timedelta(minutes=5)
 RUN_DISCOVERY_TIMEOUT = timedelta(minutes=30)
 SNAPCRAFT_PATHS = {"snap/snapcraft.yaml", "snapcraft.yaml"}
@@ -85,203 +79,8 @@ PASSED = "passed"
 log = logging.getLogger("orchestrator")
 
 
-class RateLimitDeferred(Exception):
-    """No more GitHub requests should be made during this scan."""
-
-
-class GitHub:
-    """Minimal GitHub REST API client."""
-
-    def __init__(self, token, api_url=GITHUB_API_URL):
-        self.token = token
-        self.api_url = api_url.rstrip("/")
-
-    def _request(self, method, url, body=None):
-        if not url.startswith("http"):
-            url = self.api_url + url
-        data = json.dumps(body).encode() if body is not None else None
-        request = urllib.request.Request(url, data=data, method=method)
-        request.add_header("Accept", "application/vnd.github+json")
-        request.add_header("X-GitHub-Api-Version", "2022-11-28")
-        if self.token:
-            request.add_header("Authorization", "Bearer " + self.token)
-        if data is not None:
-            request.add_header("Content-Type", "application/json")
-        # Failed writes may have been applied, which callers reconcile, so only reads are retried
-        # on errors; writes are retried only when the request provably never reached the server.
-        retryable = is_transient if method == "GET" else request_not_sent
-        what = f"{method} {url}"
-        try:
-            return _with_retries(lambda: self._send(request), retryable=retryable, what=what)
-        except NETWORK_ERRORS as error:
-            error.add_note(what)
-            if is_rate_limit(error):
-                raise RateLimitDeferred(describe(error)) from error
-            raise
-
-    @staticmethod
-    def _send(request):
-        with urllib.request.urlopen(request, timeout=60) as response:
-            content = response.read()
-            payload = json.loads(content) if content else None
-            return payload, response.headers.get("Link", "")
-
-    def get(self, path):
-        return self._request("GET", path)[0]
-
-    def get_all(self, path, key=None):
-        """GET all pages of a list endpoint.
-
-        `key` is the name of the list in the response for endpoints that wrap
-        the list in an object (e.g. "check_runs").
-        """
-        separator = "&" if "?" in path else "?"
-        url = f"{path}{separator}per_page=100"
-        items = []
-        while url:
-            payload, link = self._request("GET", url)
-            items.extend(payload[key] if key else payload)
-            url = _next_link(link)
-        return items
-
-    def post(self, path, body):
-        return self._request("POST", path, body)[0]
-
-    def graphql(self, query, variables):
-        response = self.post("/graphql", {"query": query, "variables": variables})
-        if response.get("errors"):
-            messages = "; ".join(error["message"] for error in response["errors"])
-            raise ValueError(f"GitHub GraphQL: {messages}")
-        return response["data"]
-
-    def put(self, path, body):
-        return self._request("PUT", path, body)[0]
-
-    def patch(self, path, body):
-        return self._request("PATCH", path, body)[0]
-
-    def delete(self, path):
-        return self._request("DELETE", path)[0]
-
-
-def _next_link(link_header):
-    for part in link_header.split(","):
-        match = re.match(r'\s*<([^>]+)>;\s*rel="next"', part)
-        if match:
-            return match.group(1)
-    return None
-
-
 def parse_time(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
-
-
-def is_transient(error):
-    """Whether an error is a temporary network, rate-limit or GitHub availability problem."""
-    if isinstance(error, urllib.error.HTTPError):
-        return error.code in RETRYABLE_STATUSES or 500 <= error.code < 600 or is_rate_limit(error)
-    if isinstance(error, http.client.InvalidURL):
-        return False  # A malformed URL never succeeds on retry.
-    # A bad certificate is a permanent configuration problem; urllib wraps it in URLError.
-    cause = error.reason if isinstance(error, urllib.error.URLError) else error
-    if isinstance(cause, ssl.SSLCertVerificationError):
-        return False
-    return isinstance(error, NETWORK_ERRORS)
-
-
-def request_not_sent(error):
-    """Whether the request provably never reached the server, so even a write is safe to retry."""
-    return isinstance(error, urllib.error.URLError) and isinstance(
-        error.reason, (ConnectionRefusedError, socket.gaierror),
-    )
-
-
-def parse_retry_after(value):
-    """Parse a Retry-After header, which is either delay-seconds or an HTTP-date."""
-    try:
-        seconds = float(value)
-    except ValueError:
-        seconds = None
-    if seconds is not None:
-        return max(seconds, 0.0) if math.isfinite(seconds) else None
-    try:
-        when = email.utils.parsedate_to_datetime(value)
-    except (TypeError, ValueError):
-        return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=timezone.utc)
-    return max((when - datetime.now(timezone.utc)).total_seconds(), 0.0)
-
-
-def server_wait(error):
-    """Seconds the server asked us to wait (Retry-After or rate-limit reset), if any."""
-    if not isinstance(error, urllib.error.HTTPError):
-        return None
-    headers = error.headers or {}
-    if headers.get("Retry-After") is not None:
-        delay = parse_retry_after(headers["Retry-After"])
-        if delay is not None:
-            return delay
-    if headers.get("X-RateLimit-Remaining") == "0":
-        try:
-            delay = float(headers.get("X-RateLimit-Reset")) - time.time() + 1
-        except (TypeError, ValueError):
-            return None
-        return max(delay, 0.0) if math.isfinite(delay) else None
-    return None
-
-
-def describe(error):
-    """The error message followed by the failed request, when known."""
-    return " ".join([str(error), *getattr(error, "__notes__", [])])
-
-
-def _with_retries(func, attempts=REQUEST_ATTEMPTS, retryable=is_transient, what=None):
-    for attempt in range(1, attempts + 1):
-        try:
-            return func()
-        except NETWORK_ERRORS as error:
-            if attempt == attempts or not retryable(error):
-                raise
-            delay = server_wait(error)
-            if delay is None:
-                if is_rate_limit(error):
-                    delay = RATE_LIMIT_BASE_DELAY * 2 ** (attempt - 1)
-                else:
-                    delay = RETRY_BASE_DELAY * 2 ** (attempt - 1) * random.uniform(0.5, 1.5)
-            if delay > MAX_RETRY_WAIT:
-                raise
-            log.warning("Transient error on %s (%s); retrying in %.1fs (attempt %d/%d)",
-                        what or "request", error, delay, attempt, attempts)
-            time.sleep(delay)
-
-
-def uncertain_write(error):
-    if isinstance(error, urllib.error.HTTPError):
-        return error.code == 408 or 500 <= error.code < 600
-    return True  # A transport failure may happen after GitHub applied the write.
-
-
-def is_rate_limit(error):
-    if not isinstance(error, urllib.error.HTTPError):
-        return False
-    headers = error.headers or {}
-    if error.code == 429:
-        return True
-    if error.code != 403:
-        return False
-    if headers.get("Retry-After") is not None or headers.get("X-RateLimit-Remaining") == "0":
-        return True
-    # GitHub sometimes identifies secondary limits only in the JSON message.
-    # The response stream is consumable, so retain the result for later handlers.
-    if not hasattr(error, "_secondary_rate_limit"):
-        try:
-            payload = json.loads(error.read(65536))
-        except (*NETWORK_ERRORS, ValueError):
-            payload = None
-        message = payload.get("message") if isinstance(payload, dict) else None
-        error._secondary_rate_limit = isinstance(message, str) and "secondary rate limit" in message.lower()
-    return error._secondary_rate_limit
 
 
 def fetch_catalog(url=CATALOG_URL):
@@ -289,7 +88,7 @@ def fetch_catalog(url=CATALOG_URL):
         with urllib.request.urlopen(url, timeout=60) as response:
             return json.loads(response.read())
 
-    return _with_retries(fetch)
+    return with_retries(fetch)
 
 
 def repos_from_catalog(catalog):
@@ -494,13 +293,13 @@ class Orchestrator:
             for repo in repos:
                 try:
                     pulls = self.github.get_all(f"/repos/{repo}/pulls?state=open")
-                except (*NETWORK_ERRORS, ValueError) as e:
+                except API_ERRORS as e:
                     record("%s: failed to list PRs: %s", repo, error=e)
                     continue
                 for pr in pulls:
                     try:
                         self.process(repo, pr)
-                    except (*NETWORK_ERRORS, ValueError) as e:
+                    except API_ERRORS as e:
                         record("%s#%s: %s", repo, pr["number"], error=e)
         except RateLimitDeferred as error:
             log.warning("GitHub rate limit; deferring the rest of the scan to the next run: %s", error)
@@ -725,7 +524,7 @@ class Orchestrator:
                     }""",
                     {"ids": batch},
                 )
-            except (*NETWORK_ERRORS, ValueError) as error:
+            except API_ERRORS as error:
                 log.warning("%s: could not read older comment visibility: %s", ref, describe(error))
                 continue
             for node_id, node in zip(batch, data["nodes"]):
@@ -745,7 +544,7 @@ class Orchestrator:
                     )
                     if not data["minimizeComment"]["minimizedComment"]["isMinimized"]:
                         raise ValueError("GitHub did not minimize the comment")
-                except (*NETWORK_ERRORS, ValueError) as error:
+                except API_ERRORS as error:
                     log.warning("%s: could not minimize comment %s: %s", ref, node_id, describe(error))
 
     def reconcile_label(self, repo, pr, ref, trigger, jobs_pending):
