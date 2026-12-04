@@ -6,6 +6,7 @@ import urllib.error
 from datetime import datetime
 from unittest.mock import patch
 
+import github_client
 import orchestrator
 from orchestrator import FAILED, PASSED, PENDING, Orchestrator
 
@@ -691,13 +692,36 @@ class TestMain(unittest.TestCase):
                     self.assertEqual(orchestrator.main(["--repo", REPO, *flags]), 0)
                     self.assertEqual(cls.call_args.args[1], expected)
 
+    def run_main(self, args, catalog):
+        with (
+            patch.dict(os.environ, {"GITHUB_TOKEN": "test-token"}, clear=True),
+            patch.object(orchestrator, "Orchestrator") as cls,
+            patch.object(orchestrator, "fetch_catalog", return_value=catalog),
+            patch.object(orchestrator.logging, "basicConfig"),
+        ):
+            cls.return_value.run.return_value = 0
+            orchestrator.main(args)
+            return cls.return_value.run.call_args.args[0]
+
+    def test_catalog_repos_are_processed_in_random_order(self):
+        catalog = [{"snap": n, "repo_url": f"https://github.com/canonical/{n}"} for n in "abcdefgh"]
+        sorted_repos = orchestrator.repos_from_catalog(catalog)
+        with patch.object(orchestrator.random, "shuffle", side_effect=lambda r: r.reverse()):
+            repos = self.run_main([], catalog)
+        self.assertEqual(repos, sorted_repos[::-1])
+
+    def test_explicit_repos_keep_their_order(self):
+        with patch.object(orchestrator.random, "shuffle") as shuffle:
+            self.assertEqual(self.run_main(["--repo", "b/b", "--repo", "a/a"], []), ["b/b", "a/a"])
+        shuffle.assert_not_called()
+
 
 class TestPagination(unittest.TestCase):
     def test_next_link(self):
         header = '<https://api.github.com/x?page=2>; rel="next", <https://api.github.com/x?page=5>; rel="last"'
-        self.assertEqual(orchestrator._next_link(header), "https://api.github.com/x?page=2")
-        self.assertIsNone(orchestrator._next_link('<https://api.github.com/x?page=1>; rel="prev"'))
-        self.assertIsNone(orchestrator._next_link(""))
+        self.assertEqual(github_client.next_link(header), "https://api.github.com/x?page=2")
+        self.assertIsNone(github_client.next_link('<https://api.github.com/x?page=1>; rel="prev"'))
+        self.assertIsNone(github_client.next_link(""))
 
     def test_all_pages_of_wrapped_results(self):
         github = orchestrator.GitHub("test-token")

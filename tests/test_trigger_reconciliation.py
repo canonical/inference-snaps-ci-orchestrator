@@ -233,27 +233,20 @@ class TriggerReconciliationTests(unittest.TestCase):
         self.assertEqual(self.label_requests, 3)
 
     def test_rate_limited_label_is_retried_on_later_run(self):
-        for status, headers in (
-            (429, None),
-            (403, {"Retry-After": "60"}),
-            (403, {"X-RateLimit-Remaining": "0"}),
-        ):
-            with self.subTest(status=status, headers=headers):
-                self.comment = None
-                self.label_requests = 0
-                with HTTPError(self.issue, status, "Rate limited", headers, BytesIO()) as error:
-                    self.label_error = error
-                    with self.assertLogs("orchestrator", level="WARNING"):
-                        self.assertEqual(self.poll(), "wait")
-                self.assertEqual(self.state().state, "label-requested")
-                self.assertEqual(self.label_requests, 1)
+        # The client turns persistent rate limits into RateLimitDeferred, which aborts the scan
+        # without triage so a later run can reconcile the saved label intent.
+        self.label_error = orch.RateLimitDeferred("GitHub rate limit")
+        with self.assertRaises(orch.RateLimitDeferred):
+            self.poll()
+        self.assertEqual(self.state().state, "label-requested")
+        self.assertEqual(self.label_requests, 1)
 
-                self.now += orch.LABEL_RETRY_GRACE
-                self.label_error = None
-                later_run = orch.Orchestrator(self.github, dry_run=False)
-                self.assertEqual(later_run.process(self.repo, self.pr), "label")
-                self.assertEqual(self.state().state, "waiting-for-run")
-                self.assertEqual(self.label_requests, 2)
+        self.now += orch.LABEL_RETRY_GRACE
+        self.label_error = None
+        later_run = orch.Orchestrator(self.github, dry_run=False)
+        self.assertEqual(later_run.process(self.repo, self.pr), "label")
+        self.assertEqual(self.state().state, "waiting-for-run")
+        self.assertEqual(self.label_requests, 2)
 
     def test_permission_denied_label_still_needs_triage(self):
         with HTTPError(self.issue, 403, "Forbidden", {}, BytesIO()) as error:

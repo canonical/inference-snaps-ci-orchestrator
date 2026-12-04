@@ -13,6 +13,12 @@ The [Run CI Orchestrator](.github/workflows/run-orchestrator.yaml) workflow call
    result in a PR comment.
 3. Merge only the tested commit, and only after the lab tests and other checks pass.
 
+When GitHub rate-limits a read, the orchestrator honors `Retry-After` or the
+quota reset time. If there is no such hint, the required wait exceeds one
+minute, the read runs out of attempts, or a write is rate-limited, it defers the
+rest of the scan to the next scheduled run. A rate limit reported in a GraphQL
+response also defers the scan, even when the HTTP status is 200.
+
 ## Development
 
 From the repository root, create and activate a virtual environment, then install
