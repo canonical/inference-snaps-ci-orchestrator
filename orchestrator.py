@@ -16,11 +16,14 @@ On every run this script:
 
 import argparse
 import base64
+import http.client
 import json
 import logging
 import os
+import random
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,6 +39,13 @@ RENOVATE_AUTHORS = {"renovate[bot]"}
 LAB_WORKFLOW = ".github/workflows/pr-label.yaml"
 LAB_JOB_RE = re.compile(r"^trigger-tests / test(?: \(| /|$)")
 MAX_LABEL_ATTEMPTS = 3
+REQUEST_ATTEMPTS = 4
+RETRY_BASE_DELAY = 2.0
+RETRYABLE_STATUSES = {500, 502, 503, 504}
+# Transient failures tolerated per run before the run is reported as failed.
+MAX_TRANSIENT_ERRORS = 2
+# HTTPError and TimeoutError are subclasses of OSError; RemoteDisconnected is not wrapped by urllib.
+NETWORK_ERRORS = (OSError, http.client.HTTPException)
 LABEL_RETRY_GRACE = timedelta(minutes=5)
 RUN_DISCOVERY_TIMEOUT = timedelta(minutes=30)
 SNAPCRAFT_PATHS = {"snap/snapcraft.yaml", "snapcraft.yaml"}
@@ -86,6 +96,12 @@ class GitHub:
             request.add_header("Authorization", "Bearer " + self.token)
         if data is not None:
             request.add_header("Content-Type", "application/json")
+        # Only reads are retried; a failed write may have been applied, which callers reconcile.
+        attempts = REQUEST_ATTEMPTS if method == "GET" else 1
+        return _with_retries(lambda: self._send(request), attempts)
+
+    @staticmethod
+    def _send(request):
         with urllib.request.urlopen(request, timeout=60) as response:
             content = response.read()
             payload = json.loads(content) if content else None
@@ -141,6 +157,25 @@ def parse_time(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
+def is_transient(error):
+    """Whether an error is a temporary network or GitHub availability problem."""
+    if isinstance(error, urllib.error.HTTPError):
+        return error.code in RETRYABLE_STATUSES or error.code == 408
+    return isinstance(error, NETWORK_ERRORS)
+
+
+def _with_retries(func, attempts=REQUEST_ATTEMPTS):
+    for attempt in range(1, attempts + 1):
+        try:
+            return func()
+        except NETWORK_ERRORS as error:
+            if attempt == attempts or not is_transient(error):
+                raise
+            delay = RETRY_BASE_DELAY * 2 ** (attempt - 1) * random.uniform(0.5, 1.5)
+            log.warning("Transient error (%s); retrying in %.1fs (attempt %d/%d)", error, delay, attempt, attempts)
+            time.sleep(delay)
+
+
 def uncertain_write(error):
     if isinstance(error, urllib.error.HTTPError):
         return error.code == 408 or 500 <= error.code < 600
@@ -158,8 +193,11 @@ def is_rate_limit(error):
 
 
 def fetch_catalog(url=CATALOG_URL):
-    with urllib.request.urlopen(url, timeout=60) as response:
-        return json.loads(response.read())
+    def fetch():
+        with urllib.request.urlopen(url, timeout=60) as response:
+            return json.loads(response.read())
+
+    return _with_retries(fetch)
 
 
 def repos_from_catalog(catalog):
@@ -343,20 +381,37 @@ class Orchestrator:
         self.orchestrator_run_url = orchestrator_run_url
 
     def run(self, repos):
+        """Process all repos and return the number of errors that should fail the run.
+
+        Transient errors are logged as warnings and only count once they exceed
+        MAX_TRANSIENT_ERRORS, so a brief GitHub blip doesn't fail the scheduled run.
+        """
         errors = 0
+        transient = 0
+
+        def record(message, *args, error):
+            nonlocal errors, transient
+            if is_transient(error):
+                log.warning(message + " (transient)", *args, error)
+                transient += 1
+            else:
+                log.error(message, *args, error)
+                errors += 1
+
         for repo in repos:
             try:
                 pulls = self.github.get_all(f"/repos/{repo}/pulls?state=open")
-            except (urllib.error.URLError, TimeoutError, ValueError) as e:
-                log.error("%s: failed to list PRs: %s", repo, e)
-                errors += 1
+            except (*NETWORK_ERRORS, ValueError) as e:
+                record("%s: failed to list PRs: %s", repo, error=e)
                 continue
             for pr in pulls:
                 try:
                     self.process(repo, pr)
-                except (urllib.error.URLError, TimeoutError, ValueError) as e:
-                    log.error("%s#%s: %s", repo, pr["number"], e)
-                    errors += 1
+                except (*NETWORK_ERRORS, ValueError) as e:
+                    record("%s#%s: %s", repo, pr["number"], error=e)
+        if transient > MAX_TRANSIENT_ERRORS:
+            log.error("%d transient errors exceeded the tolerated %d", transient, MAX_TRANSIENT_ERRORS)
+            errors += transient
         return errors
 
     def process(self, repo, pr):
@@ -541,7 +596,7 @@ class Orchestrator:
             comment = self.github.post(comments_path, {
                 "body": trigger_body(repo, sha, orchestrator_run_url=self.orchestrator_run_url),
             })
-        except (urllib.error.URLError, TimeoutError) as error:
+        except NETWORK_ERRORS as error:
             if not uncertain_write(error):
                 raise
             log.warning("%s: trigger comment POST uncertain (%s); checking for the saved comment", ref, error)
@@ -574,7 +629,7 @@ class Orchestrator:
                     }""",
                     {"ids": batch},
                 )
-            except (urllib.error.URLError, TimeoutError, ValueError) as error:
+            except (*NETWORK_ERRORS, ValueError) as error:
                 log.warning("%s: could not read older comment visibility: %s", ref, error)
                 continue
             for node_id, node in zip(batch, data["nodes"]):
@@ -594,7 +649,7 @@ class Orchestrator:
                     )
                     if not data["minimizeComment"]["minimizedComment"]["isMinimized"]:
                         raise ValueError("GitHub did not minimize the comment")
-                except (urllib.error.URLError, TimeoutError, ValueError) as error:
+                except (*NETWORK_ERRORS, ValueError) as error:
                     log.warning("%s: could not minimize comment %s: %s", ref, node_id, error)
 
     def reconcile_label(self, repo, pr, ref, trigger, jobs_pending):
@@ -655,7 +710,7 @@ class Orchestrator:
         self.update_trigger(repo, trigger, "label-requested")
         try:
             self.github.post(f"{issue_path}/labels", {"labels": [TRIGGER_LABEL]})
-        except (urllib.error.URLError, TimeoutError) as error:
+        except NETWORK_ERRORS as error:
             if is_rate_limit(error):
                 # The saved intent lets a later run reconcile without another write now.
                 log.warning("%s: GitHub rate-limited the label request; deferring to a later run: %s", ref, error)
