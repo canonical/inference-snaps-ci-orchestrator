@@ -160,6 +160,11 @@ class RetryTests(unittest.TestCase):
         github.get_all.side_effect = error
         return orchestrator.Orchestrator(github).run(["a/b c"])
 
+    def test_every_5xx_is_transient(self):
+        for code in (500, 501, 502, 503, 504, 520, 524, 599):
+            self.assertTrue(orchestrator.is_transient(http_error(code)), code)
+        self.assertFalse(orchestrator.is_transient(http_error(404)))
+
     def test_rate_limit_is_transient(self):
         self.assertTrue(orchestrator.is_transient(http_error(429)))
         self.assertTrue(orchestrator.is_transient(http_error(403, {"Retry-After": "5"})))

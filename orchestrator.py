@@ -44,7 +44,7 @@ LAB_JOB_RE = re.compile(r"^trigger-tests / test(?: \(| /|$)")
 MAX_LABEL_ATTEMPTS = 3
 REQUEST_ATTEMPTS = 4
 RETRY_BASE_DELAY = 2.0
-RETRYABLE_STATUSES = {429, 500, 502, 503, 504}
+RETRYABLE_STATUSES = {408, 429}  # In addition to every 5xx status.
 # Longest server-requested wait (Retry-After / rate-limit reset) that is worth sleeping through.
 MAX_RETRY_WAIT = 60.0
 # Transient failures tolerated per run before the run is reported as failed.
@@ -171,7 +171,7 @@ def parse_time(value):
 def is_transient(error):
     """Whether an error is a temporary network, rate-limit or GitHub availability problem."""
     if isinstance(error, urllib.error.HTTPError):
-        return error.code in RETRYABLE_STATUSES or error.code == 408 or is_rate_limit(error)
+        return error.code in RETRYABLE_STATUSES or 500 <= error.code < 600 or is_rate_limit(error)
     if isinstance(error, http.client.InvalidURL):
         return False  # A malformed URL never succeeds on retry.
     # A bad certificate is a permanent configuration problem; urllib wraps it in URLError.
